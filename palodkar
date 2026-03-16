@@ -1,0 +1,149 @@
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.integrate import quad
+
+# Constantes gerais
+R = 8.314          
+kB = 1.380649e-23  
+NA = 6.022e23      
+T0 = 273.15        
+
+# Parametros do hidrato (Estrutura I)
+nu_s = 2/46
+nu_l = 6/46
+Rc_s = 3.95e-10
+Rc_l = 4.33e-10
+
+# Parametros de Kihara (CO2)
+a_kihara = 0.1773e-10
+sigma = 2.9605e-10
+eps = 170.97 * kB
+
+# --- Funcoes Termodinamicas ---
+
+def func_delta(r, Rc, N):
+    # Parte da equacao do potencial de Kihara
+    t1 = (1 - r/Rc - a_kihara/Rc)**(-N)
+    t2 = (1 + r/Rc - a_kihara/Rc)**(-N)
+    return (1/N) * (t1 - t2)
+
+def pot_celula(r, Rc, z):
+    # Potencial de celula (Eq 23)
+    t1 = (sigma**12 / (Rc**11 * r)) * (func_delta(r, Rc, 10) + (a_kihara/Rc) * func_delta(r, Rc, 11))
+    t2 = (sigma**6 / (Rc**5 * r)) * (func_delta(r, Rc, 4) + (a_kihara/Rc) * func_delta(r, Rc, 5))
+    return 2 * z * eps * (t1 - t2)
+
+def const_langmuir(T, Rc, z):
+    # Integracao para achar a constante C (Eq 22)
+    func_int = lambda r: np.exp(-pot_celula(r, Rc, z) / (kB * T)) * (r**2)
+    # comeca em 1e-15 para nao dar erro de divisao por zero
+    val, _ = quad(func_int, 1e-15, Rc - a_kihara, limit=200)
+    return (4 * np.pi / (kB * T)) * val
+
+def calc_fugacidade(P, T):
+    # Equacao de estado SRK para o CO2
+    Tc = 304.2
+    Pc = 7.38e6
+    omega = 0.225
+
+    m = 0.480 + 1.574*omega - 0.176*omega**2
+    Tr = T / Tc
+    alfa = (1 + m*(1 - np.sqrt(Tr)))**2
+
+    a_srk = 0.42747 * (R**2 * Tc**2 / Pc) * alfa
+    b_srk = 0.08664 * (R * Tc / Pc)
+
+    A = a_srk * P / (R**2 * T**2)
+    B = b_srk * P / (R * T)
+
+    coefs = [1, -1, A - B - B**2, -A * B]
+    Z = max(np.roots(coefs).real)
+
+    ln_phi = Z - 1 - np.log(Z - B) - (A / B) * np.log((Z + B) / Z)
+    return np.exp(ln_phi) * P
+
+def calc_theta(C, f):
+    # Ocupacao das cavidades
+    return (C * f) / (1 + C * f)
+
+def calc_mu_hidrato(theta_s, theta_l):
+    # Diferenca de potencial do hidrato (Eq 20)
+    return -(nu_s * np.log(1 - theta_s) + nu_l * np.log(1 - theta_l))
+
+def calc_mu_liquido(T, P_MPa):
+    # Diferenca de potencial da agua liquida (Eq 5)
+    dmu_0 = 1202.0
+    
+    # Integral da entalpia
+    dh_L = lambda t: -4709.5 + 0.565*(t - T0) + 0.5*0.002*(t - T0)**2
+    int_H, _ = quad(lambda t: dh_L(t) / (R * t**2), T0, T)
+    
+    # Integral do volume
+    def dV_L(p, t):
+        term = (11.818 - 9.0871e-5*t + 3.9468e-6*t**2 - 4.7254e-9*t**3 
+                - 8.4133e-4*p + 1.5207e-6*p**2 - 2.20e-9*p**3)
+        v_hidrato = (term**3) * (1e-30 * NA / 46) 
+        v_liquido = 18.015e-6                          
+        return v_hidrato - v_liquido
+        
+    int_V, _ = quad(lambda p: dV_L(p, T) / (R * T), 0, P_MPa)
+    int_V = int_V * 1e6 # converte para bater com as unidades de J/mol
+    
+    ln_aw = np.log(0.98) # atividade da agua simplificada
+    
+    return (dmu_0 / (R * T0)) - int_H + int_V - ln_aw
+
+# --- Execucao Principal ---
+
+# Condicoes do experimento (Figura 7)
+T_exp = 275.15
+P_exp = 3e6
+P_MPa = 3.0
+
+# Parametros cineticos para Silica Gel (Tabela 2)
+alfa = 0.7234
+beta = 0.3000
+A_leito = 0.12
+K0 = 4.39e2
+Ea = 11519.5
+
+# 1. Termodinamica
+f = calc_fugacidade(P_exp, T_exp)
+
+# Cavidade pequena z=20, grande z=24
+Cs = const_langmuir(T_exp, Rc_s, 20)
+Cl = const_langmuir(T_exp, Rc_l, 24)
+
+ts = calc_theta(Cs, f)
+tl = calc_theta(Cl, f)
+
+mu_H = calc_mu_hidrato(ts, tl)
+mu_L = calc_mu_liquido(T_exp, P_MPa)
+
+# 2. Cinetica
+tempo = np.linspace(0, 500, 200) # array de tempo em minutos
+
+# Constante k (Arrhenius)
+k = K0 * np.exp(-Ea / (R * T_exp))
+forca_motriz = mu_L - mu_H
+
+# Calculo da curva de conversao
+if forca_motriz > 0:
+    taxa = k * beta * A_leito * forca_motriz
+    conversao = alfa * (1 - np.exp(-taxa * tempo))
+else:
+    print("Erro: Forca motriz negativa.")
+    conversao = np.zeros_like(tempo)
+
+# 3. Grafico
+plt.figure(figsize=(8, 6))
+plt.plot(tempo, conversao * 100, label="Modelo - Silica Gel", color="blue", linewidth=2)
+
+plt.xlabel("Tempo (min)")
+plt.ylabel("Conversão de água em hidrato (%)")
+plt.title(f"Cinética de Formação de Hidrato - Sílica Gel\n(T = {T_exp} K, P = {P_MPa} MPa)")
+plt.xlim(0, 500)
+plt.ylim(0, 100)
+plt.grid(True, linestyle="--", alpha=0.6)
+plt.legend()
+plt.show()
